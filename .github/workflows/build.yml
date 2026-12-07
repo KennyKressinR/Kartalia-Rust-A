@@ -1,0 +1,148 @@
+# Ruta en el repositorio: .github/workflows/build.yml
+# Compila Kartalia (Rust 100 % nativo, sin WebView) a un APK instalable para Android arm64.
+# La versión sale de version.txt (ej.: 1.0 → 1.1 → 1.2). El APK queda como artefacto del
+# workflow y también como archivo descargable directo en la pestaña «Releases».
+
+name: Kartalia APK (Rust nativo)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_PLATFORM: "34"
+  ANDROID_BUILD_TOOLS: "34.0.0"
+  ANDROID_NDK_VERSION: "27.2.12479018"
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Leer version.txt y aplicarla a Cargo.toml
+        id: ver
+        shell: bash
+        run: |
+          V="$(tr -cd '0-9.' < version.txt 2>/dev/null || true)"
+          [ -n "$V" ] || V="1.0"
+          IFS=. read -r A B C _ <<< "$V"
+          A="${A:-1}"; B="${B:-0}"; C="${C:-0}"
+          SEMVER="${A}.${B}.${C}"
+          NAME="${A}.${B}"
+          [ "$C" = "0" ] || NAME="${SEMVER}"
+          sed -i "0,/^version = \".*\"/s//version = \"${SEMVER}\"/" Cargo.toml
+          echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "Versión ${NAME} (Cargo ${SEMVER})"
+          grep -m1 '^version' Cargo.toml
+
+      - name: Instalar Rust con destino Android arm64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Caché de dependencias
+        uses: Swatinem/rust-cache@v2
+
+      - name: Instalar cargo-apk
+        shell: bash
+        run: |
+          command -v cargo-apk >/dev/null || cargo install cargo-apk --version 0.10.0 --locked
+          cargo apk --help | head -3
+
+      - name: Preparar Android SDK y NDK
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          PKGS=()
+          [ -d "$SDK/platforms/android-$ANDROID_PLATFORM" ] || PKGS+=("platforms;android-$ANDROID_PLATFORM")
+          [ -d "$SDK/build-tools/$ANDROID_BUILD_TOOLS" ] || PKGS+=("build-tools;$ANDROID_BUILD_TOOLS")
+          [ -d "$SDK/ndk/$ANDROID_NDK_VERSION" ] || PKGS+=("ndk;$ANDROID_NDK_VERSION")
+          if [ "${#PKGS[@]}" -gt 0 ]; then
+            echo "Instalando: ${PKGS[*]}"
+            yes | sudo -E "$SM" --sdk_root="$SDK" --licenses > /dev/null || true
+            sudo -E "$SM" --sdk_root="$SDK" "${PKGS[@]}"
+          fi
+          {
+            echo "ANDROID_HOME=$SDK"
+            echo "ANDROID_SDK_ROOT=$SDK"
+            echo "ANDROID_NDK_ROOT=$SDK/ndk/$ANDROID_NDK_VERSION"
+            echo "ANDROID_NDK_HOME=$SDK/ndk/$ANDROID_NDK_VERSION"
+          } >> "$GITHUB_ENV"
+
+      - name: Preparar icono (icon.png o uno por defecto)
+        shell: bash
+        run: |
+          sudo apt-get install -y imagemagick > /dev/null
+          if [ ! -f icon.png ]; then
+            convert -size 512x512 xc:'#0d0d1a' -fill '#ba7517' -draw 'circle 256,256 256,60' \
+              -fill '#0d0d1a' -draw 'circle 256,256 256,150' icon.png
+          fi
+          for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            n="${d%%:*}"; s="${d##*:}"
+            mkdir -p "res/mipmap-$n"
+            convert icon.png -resize "${s}x${s}^" -gravity center -extent "${s}x${s}" "res/mipmap-$n/ic_launcher.png"
+          done
+          ls res
+
+      - name: Preparar firma estable
+        shell: bash
+        env:
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          PASS="${KS_PASS:-kartalia-kenny}"
+          if [ -f kartalia.keystore ]; then
+            KS="$PWD/kartalia.keystore"
+          else
+            KS="$RUNNER_TEMP/temporal.keystore"
+            keytool -genkeypair -keystore "$KS" -storetype PKCS12 -alias kartalia -keyalg RSA -keysize 2048 \
+              -validity 36500 -storepass "$PASS" -keypass "$PASS" -dname "CN=Kartalia"
+            echo "::warning::No hay kartalia.keystore en el repositorio: se firmó con una llave temporal y Android no dejará instalar este APK encima de uno anterior."
+          fi
+          echo "CARGO_APK_RELEASE_KEYSTORE=$KS" >> "$GITHUB_ENV"
+          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
+
+      - name: Compilar el APK (release, aarch64)
+        run: cargo apk build --release --lib
+
+      - name: Renombrar el APK con su versión
+        id: apk
+        shell: bash
+        run: |
+          SRC="$(find target -type f -name '*.apk' -path '*release*' ! -name '*unaligned*' | head -n 1)"
+          test -n "$SRC" || { echo "No se generó ningún APK"; exit 1; }
+          OUT="Kartalia_v${{ steps.ver.outputs.name }}.apk"
+          cp "$SRC" "$OUT"
+          ls -lh "$OUT"
+          BT="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          "$BT/zipalign" -c 4 "$OUT" && echo "zipalign: OK"
+          "$BT/apksigner" verify --verbose "$OUT"
+          echo "file=$OUT" >> "$GITHUB_OUTPUT"
+
+      - name: Subir el APK como artefacto del workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kartalia-v${{ steps.ver.outputs.name }}
+          path: ${{ steps.apk.outputs.file }}
+          if-no-files-found: error
+
+      - name: Publicar en Releases (descarga directa del .apk)
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.name }}
+          name: Kartalia v${{ steps.ver.outputs.name }}
+          files: ${{ steps.apk.outputs.file }}
